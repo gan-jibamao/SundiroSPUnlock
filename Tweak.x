@@ -29,7 +29,7 @@
 #include <dlfcn.h>
 #import <os/log.h>
 
-#define SPVER        @"1.3.13"
+#define SPVER        @"1.3.14"
 #define kKillSwitch  @"/var/mobile/Library/Preferences/com.jibamao.spsundiro.off"
 #define kLogPathConf @"/var/mobile/Library/Preferences/com.jibamao.spsundiro.logpath"
 #define kLogDefault  "/var/mobile/Library/Logs/sundirosp.log"
@@ -294,6 +294,16 @@ static BOOL SPFlag(NSString *k, BOOL def) {
     } @catch (NSException *e) { return def; }
 }
 
+// ★ 1.3.14-A1：整数偏好读取。必须走 kPrefsSuite（com.jibamao.spsundiro），
+//   不能用 standardUserDefaults —— 在 SpringBoard 里那是 SpringBoard 自己的域，
+//   `defaults write com.jibamao.spsundiro rssiFloor -int -95` 读不到。
+static NSInteger SPIntPref(NSString *k, NSInteger def) {
+    @try {
+        NSNumber *v = [[[NSUserDefaults alloc] initWithSuiteName:kPrefsSuite] objectForKey:k];
+        return v ? v.integerValue : def;
+    } @catch (NSException *e) { return def; }
+}
+
 // App 侧把学到的车写进它自己的域 "sb.vehicle"，同以 mobile 用户读得到
 //════════════ 读取官方 App 学到的车辆 UUID ════════════
 // ★ 关键：App 用的是 [NSUserDefaults standardUserDefaults]（见 SundiroBLE.m:389/428），
@@ -424,6 +434,18 @@ static const unsigned char kStatusFrame[26] = {
 @property (nonatomic, assign) NSTimeInterval    kaAt;         // 上次保活时刻
 @property (nonatomic, assign) NSTimeInterval    kaLogAt;      // 保活日志限流
 @property (nonatomic, assign) NSInteger         kaCount;      // 保活计数
+// ★ 1.3.14-A1：弱信号连接门禁
+//   真机账（12-05 09:52 → 12-06 08:24，22.5 小时）：
+//     327 次连接里只有 202 次能走到写特征就绪（62%），147 次「FFF0 服务发现 3.5 秒未回」；
+//     00:00–07:00 独占 314 次（96%），连接寿命中位只有 10 秒，88 次不到 5 秒。
+//     车 RSSI 全程 -87 ~ -101，夜间中位 -94；而三次成功解锁全部发生在 -87。
+//   结论：-92 以下连上也供不上 GATT，纯粹空转。低于门禁只扫描、不连接。
+@property (nonatomic, assign) NSTimeInterval    rssiGateLogAt; // 门禁日志限流
+// ★ 1.3.14-A2：短命连接退避
+//   327 次连接里有 194 次活不过 30 秒。这种连接重连一百次还是同样结果，
+//   只会把无线电一直占着。连续短命 → 指数冷却，活过 30 秒即清零。
+@property (nonatomic, assign) NSInteger         shortFails;    // 连续短命连接次数
+@property (nonatomic, assign) NSTimeInterval    connUpAt;      // 本次连接建立时刻（算寿命用）
 @property (nonatomic, assign) BOOL              connecting;   // ★ B2：连接请求已下发（原子守卫）
 @property (nonatomic, assign) NSTimeInterval    connAt;       // ★ 1.2.2：连接请求下发时刻（守卫卡死判定用）
 @property (nonatomic, assign) NSTimeInterval    guardLogAt;   // ★ 1.2.2：守卫早退日志限流
@@ -749,6 +771,21 @@ static NSDictionary *SPConnectOptions(void) {
     //   即连，链路提前备好）；「要不要解锁」由 directBegin 侧负责（按键帧触发 /
     //   睡醒补一次），人在远处不按键就不会发帧，1.2.15 想防的「远处自动解锁」
     //   同样不会发上。RSSI 只留作日志参考（_lastRSSI/_lastSeenAt 仍在 didDiscover 更新）。
+    // ★ 1.3.14-A1：弱信号门禁（默认 -92）。
+    //   22.5 小时实证：-94 dBm 下 327 次连接只有 62% 能供上 GATT，其余是 10 秒一轮的空转。
+    //   低于门槛时不发起连接，只保持扫描；信号上来（走近）下一拍自然会连。
+    //   _lastRSSI == 0 表示本次会话还没扫到过车，不拦（交给 pending connect 等）。
+    NSInteger floorV2 = SPIntPref(@"rssiFloor", -92);
+    if (floorV2 >= 0) floorV2 = -92;     // 配错（正数/0）一律回退默认
+    if (_lastRSSI != 0 && _lastRSSI < floorV2) {
+        NSTimeInterval gnow2 = SPNow();
+        if (gnow2 - _rssiGateLogAt > 120.0) {
+            _rssiGateLogAt = gnow2;
+            SPLog(@"link", @"信号 %.0f 弱于门禁 %ld —— 暂不连接，等走近",
+                  (double)_lastRSSI, (long)floorV2);
+        }
+        return;
+    }
     _connecting = YES;
     _connAt = SPNow();                                        // ★ 1.2.2：记下发时刻
     _connReqAt = _connAt;                                     // ★ 1.3.0：节流锚点
@@ -965,6 +1002,7 @@ static NSDictionary *SPConnectOptions(void) {
             }
 
             _unlocks++;
+            _shortFails = 0;    // ★ 1.3.14-A2：解锁成功 = 这条链路是好的，短命计数清零
             // ★ A1 修复：本链路已解锁，打上记号 —— 否则直发守卫第 437 行恒为假，
             //   车早已解开却每 ~30 秒（SPTick 15s × 20s 冷却）重发一轮四帧。
             //   断开时 didDisconnectPeripheral 会把它清 0，下次靠近照样解锁。
@@ -1053,12 +1091,15 @@ static NSDictionary *SPConnectOptions(void) {
         //   仅 6 次连上，「车主动发帧」= 0（用户按键完全没被识别）。
         //   正常挂起交给 forceReconnect 内部的「僵尸判定（>90 秒）」处理，
         //   这里只负责把 RSSI 记下来，不再驱动连接。
+        // ★ 1.3.14-A1：RSSI 记录挪到状态判断**之前** —— 任何状态都要更新。
+        //   原实现只在 `p.state == Connecting` 分支里记，于是断开状态下 _lastRSSI
+        //   一直是几小时前的旧值，弱信号门禁等于拿过期数据做判断。
+        NSInteger rrNow = RSSI.integerValue;
+        if (rrNow < 0 && rrNow > -127) {
+            _lastRSSI   = rrNow;
+            _lastSeenAt = SPNow();
+        }
         if (p.state == CBPeripheralStateConnecting) {
-            NSInteger rr = RSSI.integerValue;
-            if (rr < 0 && rr > -127) {
-                _lastRSSI   = rr;
-                _lastSeenAt = SPNow();
-            }
             // 唯一例外：真僵尸（挂起 >90 秒）—— 必须在这里主动调一次，
             // 否则 forceReconnect 永远不会被触发，僵尸状态无法解除。
             NSTimeInterval heldNow = (_connAt > 0) ? (SPNow() - _connAt) : 0;
@@ -1074,7 +1115,19 @@ static NSDictionary *SPConnectOptions(void) {
         //   现在：车醒着（在广播）就直接把连接推上去，1 秒节流防风暴。
         if (isMine && p.state == CBPeripheralStateDisconnected) {
             NSTimeInterval seenNow = SPNow();
-            if (seenNow - _connReqAt > 1.0) {
+            // ★ 1.3.14-A1：弱信号门禁 —— 低于阈值只扫描、不发起连接。
+            //   默认 -92：这台车实测最好 -87、三次成功解锁全在 -87；
+            //   夜间 -94 的连接 100% 供不上 GATT。可用 defaults 调：
+            //     defaults write com.jibamao.spsundiro rssiFloor -int -95
+            NSInteger floorV = SPIntPref(@"rssiFloor", -92);
+            if (floorV >= 0) floorV = -92;   // 配错一律回退默认
+            if (_lastRSSI != 0 && _lastRSSI < floorV) {
+                if (seenNow - _rssiGateLogAt > 120.0) {
+                    _rssiGateLogAt = seenNow;
+                    SPLog(@"link", @"信号 %.0f 弱于门禁 %ld —— 只扫描不连接",
+                          (double)_lastRSSI, (long)floorV);
+                }
+            } else if (seenNow - _connReqAt > 1.0) {
                 SPLog(@"link", @"★ 车在广播但链路断开 —— 立即重连（A5）");
                 _connReqAt = seenNow;
                 _connecting = YES;
@@ -1159,6 +1212,7 @@ static NSDictionary *SPConnectOptions(void) {
 - (void)centralManager:(CBCentralManager *)cm didConnectPeripheral:(CBPeripheral *)p {
     _connects++;
     _lastConnAt = SPNow();   // ★ 1.2.15：弱信号兜底计时的起点
+    _connUpAt   = _lastConnAt;   // ★ 1.3.14-A2：本次连接建立时刻（算寿命，短命冷却用）
     _connecting = NO;    // ★ B2：连接已落地，守卫复位
     _stallRetries = 0;   // ★ A1：新链路，自愈计数归零
     _saw42 = NO;         // ★ 1.2.4：新链路，42 凭证复位
@@ -1277,6 +1331,15 @@ didFailToConnectPeripheral:(CBPeripheral *)p error:(NSError *)e {
 - (void)centralManager:(CBCentralManager *)cm
 didDisconnectPeripheral:(CBPeripheral *)p error:(NSError *)e {
     BOOL gattReady = (_wr != nil);                      // ★ 1.2.6：必须在清 _wr 之前取
+    // ★ 1.3.14-A2：在这里结算连接寿命，且只结算一次。
+    //   断线有两条出口（stuckCancel 早退 / 走 retryLater），放在回调入口结算才不会漏、
+    //   也不会重复。_connUpAt == 0 表示这条链路本来就没建成（如 didFailToConnect），不计数。
+    {
+        NSTimeInterval life = (_connUpAt > 0) ? (SPNow() - _connUpAt) : 0;
+        _connUpAt = 0;
+        if (life > 0 && life < 30.0)      _shortFails++;   // 连上就断 —— 病态循环
+        else if (life >= 30.0)            _shortFails = 0;  // 活得够久，链路本身没问题
+    }
     _step = 0; _wr = nil; _nt = nil; _doneLink = 0; _linkAt = 0; _saw42 = NO;
     _kaAt = 0; _kaCount = 0;                  // ★ 1.3.13-C：新链路，保活计时归零
     _doneAt = 0; _redoOnLink = 0; _lastCarAt = 0;       // ★ 1.2.7：新链路，时效窗/补发计数/车帧时刻作废
@@ -1334,18 +1397,30 @@ didDisconnectPeripheral:(CBPeripheral *)p error:(NSError *)e {
 }
 
 - (void)retryLater:(NSString *)why {
-    // ★ 1.3.1（A）：掉线后**立即重连**，不再 1→2→4 秒退避。
-    //   1.3.0 真机（360 分钟，车在 30 米内 RSSI 中位 -94）：
-    //     12 次连接在线共 1284 秒 / 21616 秒 = 可用率仅 5.9%；
-    //     链路寿命 2s / 6s / 16s / 24s / 31s / 37s / 92s / 123s / 207s / 278s / 466s。
-    //   退避在这条链路质量下是纯损失：断开本身就意味着「已经浪费了一段时间」，
-    //   再退避 1~4 秒只会把按键落空窗口进一步放大 —— 而按键帧只能靠已建链路承载
-    //   （真机 10:36:13 / 11:03:37 两次按键命中，都是刚好落在链路活着的窗口里）。
-    //   ★ 1.3.12（A1）：去掉 0.15 秒定时器，改 dispatch_async。
-    //   这个延时唯一的目的是「别在 CoreBluetooth 的断开回调栈里直接发起连接」，
-    //   下一轮 runloop 就够，不必白等一个定时器。
-    //   真机账（11-18，16.2 小时 / 393 次断开）：断开→连上中位 12.0 秒，0.15 占 0.9%。
-    _backoff = 1.0;                              // 保留字段语义，但不再用于延时
+    // ★ 1.3.14-A2：连续短命连接指数冷却。
+    //
+    //   真机账（12-05 09:52 → 12-06 08:24，22.5 小时 / 327 次连接）：
+    //     寿命 < 5 秒 88 次、< 30 秒 106 次、< 120 秒 71 次、≥ 120 秒仅 62 次；
+    //     中位 10 秒；00:00–07:00 独占 314 次（96%）。
+    //   这种「连上就断」的循环，重连一百次还是同样结果 —— 车在 -94 dBm，
+    //   GATT 服务发现在 3.5 秒内回不来，监督超时必然断。立即重连只是把无线电一直占着。
+    //
+    //   分档：连续 3 次 → 2 分钟，6 次 → 5 分钟，10 次 → 15 分钟。
+    //   任何一次连接活过 30 秒就清零 —— 只有「连上就断」才进入冷却，
+    //   正常掉线（车走远/睡着）仍是零延时重连，行为不变。
+    NSTimeInterval cool = 0;
+    if (_shortFails >= 10)     cool = 900.0;     // 15 分钟
+    else if (_shortFails >= 6) cool = 300.0;     // 5 分钟
+    else if (_shortFails >= 3) cool = 120.0;     // 2 分钟
+
+    _backoff = 1.0;
+    if (cool > 0) {
+        SPLog(@"link", @"连续 %ld 次短命连接 —— 冷却 %.0f 秒再试（%@）",
+              (long)_shortFails, cool, why);
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(cool * NSEC_PER_SEC)),
+                       SPQueue(), ^{ [self tryConnect]; });
+        return;
+    }
     SPLog(@"link", @"%@ → 立即重连（异步）", why);
     dispatch_async(SPQueue(), ^{                                    // ★ B1
         [self tryConnect];
