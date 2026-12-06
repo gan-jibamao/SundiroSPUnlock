@@ -29,7 +29,7 @@
 #include <dlfcn.h>
 #import <os/log.h>
 
-#define SPVER        @"1.3.14"
+#define SPVER        @"1.3.15"
 #define kKillSwitch  @"/var/mobile/Library/Preferences/com.jibamao.spsundiro.off"
 #define kLogPathConf @"/var/mobile/Library/Preferences/com.jibamao.spsundiro.logpath"
 #define kLogDefault  "/var/mobile/Library/Logs/sundirosp.log"
@@ -1091,13 +1091,17 @@ static NSDictionary *SPConnectOptions(void) {
         //   仅 6 次连上，「车主动发帧」= 0（用户按键完全没被识别）。
         //   正常挂起交给 forceReconnect 内部的「僵尸判定（>90 秒）」处理，
         //   这里只负责把 RSSI 记下来，不再驱动连接。
-        // ★ 1.3.14-A1：RSSI 记录挪到状态判断**之前** —— 任何状态都要更新。
-        //   原实现只在 `p.state == Connecting` 分支里记，于是断开状态下 _lastRSSI
-        //   一直是几小时前的旧值，弱信号门禁等于拿过期数据做判断。
-        NSInteger rrNow = RSSI.integerValue;
-        if (rrNow < 0 && rrNow > -127) {
-            _lastRSSI   = rrNow;
-            _lastSeenAt = SPNow();
+        // ★ 1.3.14-A1：RSSI 记录挪到状态判断**之前**，但必须限定「这一台车」。
+        //   （1.3.14 首次装机 08:37 实测：不加 isMine 时，旁边那台 iPad 的 -93
+        //     会把车的信号覆盖掉，日志出现「车已 0 秒不可见」这种自相矛盾，
+        //     弱信号门禁等于拿别人的信号做判断 —— 必须修。）
+        //   Connecting 状态下 p 必然是车（我们只对车发过 connectPeripheral），所以两种都记。
+        if (isMine || p.state == CBPeripheralStateConnecting) {
+            NSInteger rrNow = RSSI.integerValue;
+            if (rrNow < 0 && rrNow > -127) {
+                _lastRSSI   = rrNow;
+                _lastSeenAt = SPNow();
+            }
         }
         if (p.state == CBPeripheralStateConnecting) {
             // 唯一例外：真僵尸（挂起 >90 秒）—— 必须在这里主动调一次，
