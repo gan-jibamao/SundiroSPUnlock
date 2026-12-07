@@ -29,7 +29,7 @@
 #include <dlfcn.h>
 #import <os/log.h>
 
-#define SPVER        @"1.3.15"
+#define SPVER        @"1.3.16"
 #define kKillSwitch  @"/var/mobile/Library/Preferences/com.jibamao.spsundiro.off"
 #define kLogPathConf @"/var/mobile/Library/Preferences/com.jibamao.spsundiro.logpath"
 #define kLogDefault  "/var/mobile/Library/Logs/sundirosp.log"
@@ -294,16 +294,6 @@ static BOOL SPFlag(NSString *k, BOOL def) {
     } @catch (NSException *e) { return def; }
 }
 
-// ★ 1.3.14-A1：整数偏好读取。必须走 kPrefsSuite（com.jibamao.spsundiro），
-//   不能用 standardUserDefaults —— 在 SpringBoard 里那是 SpringBoard 自己的域，
-//   `defaults write com.jibamao.spsundiro rssiFloor -int -95` 读不到。
-static NSInteger SPIntPref(NSString *k, NSInteger def) {
-    @try {
-        NSNumber *v = [[[NSUserDefaults alloc] initWithSuiteName:kPrefsSuite] objectForKey:k];
-        return v ? v.integerValue : def;
-    } @catch (NSException *e) { return def; }
-}
-
 // App 侧把学到的车写进它自己的域 "sb.vehicle"，同以 mobile 用户读得到
 //════════════ 读取官方 App 学到的车辆 UUID ════════════
 // ★ 关键：App 用的是 [NSUserDefaults standardUserDefaults]（见 SundiroBLE.m:389/428），
@@ -440,7 +430,6 @@ static const unsigned char kStatusFrame[26] = {
 //     00:00–07:00 独占 314 次（96%），连接寿命中位只有 10 秒，88 次不到 5 秒。
 //     车 RSSI 全程 -87 ~ -101，夜间中位 -94；而三次成功解锁全部发生在 -87。
 //   结论：-92 以下连上也供不上 GATT，纯粹空转。低于门禁只扫描、不连接。
-@property (nonatomic, assign) NSTimeInterval    rssiGateLogAt; // 门禁日志限流
 // ★ 1.3.14-A2：短命连接退避
 //   327 次连接里有 194 次活不过 30 秒。这种连接重连一百次还是同样结果，
 //   只会把无线电一直占着。连续短命 → 指数冷却，活过 30 秒即清零。
@@ -771,21 +760,12 @@ static NSDictionary *SPConnectOptions(void) {
     //   即连，链路提前备好）；「要不要解锁」由 directBegin 侧负责（按键帧触发 /
     //   睡醒补一次），人在远处不按键就不会发帧，1.2.15 想防的「远处自动解锁」
     //   同样不会发上。RSSI 只留作日志参考（_lastRSSI/_lastSeenAt 仍在 didDiscover 更新）。
-    // ★ 1.3.14-A1：弱信号门禁（默认 -92）。
-    //   22.5 小时实证：-94 dBm 下 327 次连接只有 62% 能供上 GATT，其余是 10 秒一轮的空转。
-    //   低于门槛时不发起连接，只保持扫描；信号上来（走近）下一拍自然会连。
-    //   _lastRSSI == 0 表示本次会话还没扫到过车，不拦（交给 pending connect 等）。
-    NSInteger floorV2 = SPIntPref(@"rssiFloor", -92);
-    if (floorV2 >= 0) floorV2 = -92;     // 配错（正数/0）一律回退默认
-    if (_lastRSSI != 0 && _lastRSSI < floorV2) {
-        NSTimeInterval gnow2 = SPNow();
-        if (gnow2 - _rssiGateLogAt > 120.0) {
-            _rssiGateLogAt = gnow2;
-            SPLog(@"link", @"信号 %.0f 弱于门禁 %ld —— 暂不连接，等走近",
-                  (double)_lastRSSI, (long)floorV2);
-        }
-        return;
-    }
+    // ★ 1.3.16：撤销 1.3.14-A1 的弱信号连接门禁。
+    //   真机反证（12-07 23:20）：RSSI -95 下照样 1.46 秒解锁成功，
+    //   而门禁设的 -92 把这类可用连接挡在了外面。
+    //   更关键的是门禁根本没起作用 —— 车一广播就走 forceReconnect 那条路（不经过这里），
+    //   全天 210 次连接里门禁只拦到 32 次 SPTick 触发的，挡的是有效连接，不是空转。
+    //   所以整段撤掉，回到「信号多弱都连」。
     _connecting = YES;
     _connAt = SPNow();                                        // ★ 1.2.2：记下发时刻
     _connReqAt = _connAt;                                     // ★ 1.3.0：节流锚点
@@ -1119,19 +1099,8 @@ static NSDictionary *SPConnectOptions(void) {
         //   现在：车醒着（在广播）就直接把连接推上去，1 秒节流防风暴。
         if (isMine && p.state == CBPeripheralStateDisconnected) {
             NSTimeInterval seenNow = SPNow();
-            // ★ 1.3.14-A1：弱信号门禁 —— 低于阈值只扫描、不发起连接。
-            //   默认 -92：这台车实测最好 -87、三次成功解锁全在 -87；
-            //   夜间 -94 的连接 100% 供不上 GATT。可用 defaults 调：
-            //     defaults write com.jibamao.spsundiro rssiFloor -int -95
-            NSInteger floorV = SPIntPref(@"rssiFloor", -92);
-            if (floorV >= 0) floorV = -92;   // 配错一律回退默认
-            if (_lastRSSI != 0 && _lastRSSI < floorV) {
-                if (seenNow - _rssiGateLogAt > 120.0) {
-                    _rssiGateLogAt = seenNow;
-                    SPLog(@"link", @"信号 %.0f 弱于门禁 %ld —— 只扫描不连接",
-                          (double)_lastRSSI, (long)floorV);
-                }
-            } else if (seenNow - _connReqAt > 1.0) {
+            // ★ 1.3.16：撤销 1.3.14-A1 的弱信号门禁（理由见 tryConnect 里的注释）。
+            if (seenNow - _connReqAt > 1.0) {
                 SPLog(@"link", @"★ 车在广播但链路断开 —— 立即重连（A5）");
                 _connReqAt = seenNow;
                 _connecting = YES;
