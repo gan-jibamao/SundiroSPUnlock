@@ -29,7 +29,7 @@
 #include <dlfcn.h>
 #import <os/log.h>
 
-#define SPVER        @"1.3.16"
+#define SPVER        @"1.3.17"
 #define kKillSwitch  @"/var/mobile/Library/Preferences/com.jibamao.spsundiro.off"
 #define kLogPathConf @"/var/mobile/Library/Preferences/com.jibamao.spsundiro.logpath"
 #define kLogDefault  "/var/mobile/Library/Logs/sundirosp.log"
@@ -435,6 +435,15 @@ static const unsigned char kStatusFrame[26] = {
 //   只会把无线电一直占着。连续短命 → 指数冷却，活过 30 秒即清零。
 @property (nonatomic, assign) NSInteger         shortFails;    // 连续短命连接次数
 @property (nonatomic, assign) NSTimeInterval    connUpAt;      // 本次连接建立时刻（算寿命用）
+// ★ 1.3.17：卡死判定的新依据 —— 「车持续可见了多久」，而不是「总共挂起了多久」。
+//   真机反证（12-07 全天）：
+//     18:50:10  车可见、已挂 108 秒  → 按 900 秒规则不取消 → 一直躺
+//     19:56:36  车可见、已挂 3870 秒 → 才取消        ← 中间 66 分钟是死的
+//   而 12-12 15:40 那次：车一出现，5 秒内就被取消重连，23 秒后解锁成功。
+//   结论：总挂起时长毫无判别力（车没来时挂 10 小时也正常），
+//   「车在广播、我们还连不上，已经这样多久」才是真指标。
+@property (nonatomic, assign) NSTimeInterval    seenBurstAt;    // 本次「车持续可见」的起点（0=不可见）
+@property (nonatomic, assign) NSInteger         stuckEsc;       // 本可见期内的取消次数（退避 30/60/120/240 秒）
 @property (nonatomic, assign) BOOL              connecting;   // ★ B2：连接请求已下发（原子守卫）
 @property (nonatomic, assign) NSTimeInterval    connAt;       // ★ 1.2.2：连接请求下发时刻（守卫卡死判定用）
 @property (nonatomic, assign) NSTimeInterval    guardLogAt;   // ★ 1.2.2：守卫早退日志限流
@@ -510,6 +519,18 @@ static void SPTick(SPUnlocker *u);   // ★ D2：start 里要启动常驻驱动�
 }
 
 //──────────────────────── 扫描 / 连接 ────────────────────────
+
+// ★ 1.3.17：记录「这台车又被扫到了」，并维护「持续可见期」。
+//   只有本车调用（UUID 命中 / 名字命中 / 正在连接的那台）。
+//   规则：距上次可见超过 60 秒 = 新的可见期，取消计数归零。
+- (void)noteCarSeen:(NSTimeInterval)now {
+    if (_lastSeenAt > 0 && now - _lastSeenAt > 60.0) {
+        _seenBurstAt = 0;         // 断了太久，重新起算
+        _stuckEsc    = 0;
+    }
+    _lastSeenAt = now;
+    if (_seenBurstAt <= 0) _seenBurstAt = now;
+}
 
 - (void)beginScan:(NSString *)why {
     if (!_cm || _cm.state != CBManagerStatePoweredOn || _scanning) return;
@@ -684,69 +705,50 @@ static NSDictionary *SPConnectOptions(void) {
             [self tryConnect];
             return;
         }
-        // ★ 1.3.13-A2：阈值 180 → 900 秒，车可见窗口 120 → 60 秒。
-        //   原来的 180 秒 + 车可见 120 秒，在真机上仍然太松：11-23→11-25 日志里
-        //   僵尸 pending 的 held 值全部落在 90~131 秒，说明「车刚广播过一次（哪怕 RSSI -94）
-        //   然后睡着」就会满足 sinceSeen<=120 从而触发 cancel —— 而这正是最常见的形态。
-        //   改为「车此刻正在广播（60 秒内扫到）+ 我们已经挂了 15 分钟」才认定真死，
-        //   把 cancel 从 54 次/35.2h 压到接近 0。cancel 之后仍保留重扫与重连。
-        if (held > 900.0 && _car.state != CBPeripheralStateConnected) {
-            // ★ 1.3.10-D 修复（条件化）：原条件是 `_car.state != CBPeripheralStateConnecting`。
-            //   但挂起时 state 恒为 Connecting(1)，`!= Connecting` 永远为假 ⇒
-            //   这条 3 分钟兜底一次都没执行过。
-            //   1.3.9 真机铁证（三天日志）：240 条「已挂 > 600 秒」，
-            //   最长 21542 秒（5.98 小时）；11-06 04:03 挂 9.29 小时、
-            //   11-08 04:03 挂 2.11 小时，全部显示「外设状态=1」，
-            //   而「★ 连接卡死」日志出现 0 次 —— 条件从未成立。
-            //
-            //   ★ 但不能无条件每 3 分钟取消一次 —— 那会把「车睡着时安静等待」
-            //     变成「每 3 分钟折腾一次」，白耗电，还可能丢掉车醒的瞬间。
-            //     真机佐证：11-06 18:45→04:03 与 11-08 01:56→07:13 两段长挂起里，
-            //     车 SDH-49D6FD **一次广播都没出现**（3 处命中全是 plist 里的固定车名，
-            //     不是扫描命中）。也就是说 cancel+reconnect 在这两段里毫无意义。
-            //
-            //   条件化判据（1.3.13-A2 收紧）：只有「车此刻正在广播（≤60 秒前扫到过）」
-            //   且已挂 15 分钟（见上面的 held > 900）才判定卡死。
-            //     · 车此刻在广播却仍连不上 ⇒ 真卡死，必须 cancel 重来
-            //     · 车不可见（睡着） ⇒ 保持 pending 安静等待，绝不折腾
-            NSTimeInterval sinceSeen = (_lastSeenAt > 0) ? (gnow - _lastSeenAt) : 1e9;
-            if (sinceSeen <= 60.0) {
-                SPLog(@"link", @"★ 连接卡死 %.0f 秒（状态=%ld，车可见 %.0f 秒前）—— 取消重来",
-                      held, (long)_car.state, sinceSeen);
+        // ★ 1.3.17 卡死判定重写：依据从「总挂起时长」换成「车持续可见时长」。
+        //
+        //   旧规则（held > 900 秒 + 车可见 ≤60 秒）的两个反证：
+        //     · 12-07 18:50:10  车可见、已挂 108 秒  → 不取消 → 一直躺
+        //       12-07 19:56:36  车可见、已挂 3870 秒 → 才取消   ← 中间 66 分钟是死的
+        //     · 12-12 15:40:05  车一出现，5 秒内取消重连，23 秒后解锁成功
+        //   总挂起时长毫无判别力：车没来时挂 10 小时也完全正常（12-12 那次 38484 秒）。
+        //   「车正在广播、我们却连不上、已经这样多久」才是真指标。
+        //
+        //   新规则：车持续可见满 N 秒仍处于 Connecting ⇒ 判定真死，取消重来。
+        //     N 按本可见期内的取消次数退避：30 → 60 → 120 → 240 秒（封顶 240）。
+        //   车一不广播（>60 秒没扫到）就重置可见期，绝不在车睡着时瞎折腾。
+        if (_car.state == CBPeripheralStateConnecting && _seenBurstAt > 0) {
+            NSTimeInterval vis  = gnow - _seenBurstAt;
+            NSTimeInterval need = 30.0;
+            if      (_stuckEsc >= 3) need = 240.0;
+            else if (_stuckEsc >= 2) need = 120.0;
+            else if (_stuckEsc >= 1) need =  60.0;
+            if (vis >= need) {
+                SPLog(@"link", @"★ 车已持续可见 %.0f 秒仍连不上（总挂起 %.0f 秒，第 %ld 次退避）—— 取消重来",
+                      vis, held, (long)(_stuckEsc + 1));
                 _connecting = NO;
                 _connAt = 0;
                 _backoff = 1.0;
                 _stuckCancel = YES;                 // 断线回调里不再重复排程
                 [_cm cancelPeripheralConnection:_car];
-                // ★ 附带：取消后必须重扫，否则 A5 无从触发（同 C 阶段）。
+                // ★ 取消后必须重扫，否则 A5 无从触发（同 C 阶段）。
                 [self stopScan:@"卡死取消后复位扫描标志"];
                 [self beginScan:@"卡死取消后重扫"];
+                _stuckEsc++;
+                _seenBurstAt = gnow;                // 重新起算这一轮
                 dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.0 * NSEC_PER_SEC)),
                                SPQueue(), ^{ [self tryConnect]; });
                 return;
             }
-            // 车不可见：不取消，只在日志里点明「在等车醒」，10 分钟一条别刷屏
-            if (gnow - _guardLogAt > 600.0) {
-                _guardLogAt = gnow;
-                // ★ 1.3.11：_lastSeenAt==0 时 sinceSeen 是 1e9 哨兵，只服务上面「<=120」的判据，
-                //   不能原样拼进日志 —— 1.3.10 真机刷过 93 条「车已 1000000000 秒不可见」。
-                NSString *seenText = (_lastSeenAt > 0)
-                    ? [NSString stringWithFormat:@"车已 %.0f 秒不可见", sinceSeen]
-                    : @"本次会话从未见过车";
-                SPLog(@"link", @"连接挂起 %.0f 秒（状态=%ld）—— %@，继续等车广播",
-                      held, (long)_car.state, seenText);
-            }
-            return;
         }
-        if (gnow - _guardLogAt > 600.0) {       // 健康挂起（状态=1）：10 分钟一条，中性措辞
+        // 状态日志：10 分钟一条，别刷屏
+        if (gnow - _guardLogAt > 600.0) {
             _guardLogAt = gnow;
-            // ★ 1.3.13-A2：阈值抬到 900 秒后，「车已 N 秒不可见」这条会很少走到，
-            //   把可见性信息并进健康挂起日志，保留诊断价值。
             NSTimeInterval ss = (_lastSeenAt > 0) ? (gnow - _lastSeenAt) : -1.0;
             NSString *seenText = (ss >= 0)
                 ? [NSString stringWithFormat:@"车已 %.0f 秒不可见", ss]
                 : @"本次会话从未见过车";
-            SPLog(@"link", @"连接请求仍在挂起（已挂 %.0f 秒，外设状态=%ld）—— %@",
+            SPLog(@"link", @"连接挂起 %.0f 秒（状态=%ld）—— %@",
                   held, (long)_car.state, seenText);
         }
         return;
@@ -1078,10 +1080,8 @@ static NSDictionary *SPConnectOptions(void) {
         //   Connecting 状态下 p 必然是车（我们只对车发过 connectPeripheral），所以两种都记。
         if (isMine || p.state == CBPeripheralStateConnecting) {
             NSInteger rrNow = RSSI.integerValue;
-            if (rrNow < 0 && rrNow > -127) {
-                _lastRSSI   = rrNow;
-                _lastSeenAt = SPNow();
-            }
+            if (rrNow < 0 && rrNow > -127) _lastRSSI = rrNow;
+            [self noteCarSeen:SPNow()];      // ★ 1.3.17：维护可见期
         }
         if (p.state == CBPeripheralStateConnecting) {
             // 唯一例外：真僵尸（挂起 >90 秒）—— 必须在这里主动调一次，
@@ -1163,7 +1163,7 @@ static NSDictionary *SPConnectOptions(void) {
         }
         _rssiPrev   = _lastRSSI;
         _lastRSSI   = r;
-        _lastSeenAt = now;
+        [self noteCarSeen:now];              // ★ 1.3.17：名字命中的车也计入可见期
         BOOL trending = (_risingCount >= 3 && (now - _trendConnAt > 60.0));
         if (trending) _trendConnAt = now;
         // ★ 1.3.4：原来是 %s + C 字符串，中文经 NSString 系统编码（MacRoman）解释后
@@ -1186,6 +1186,8 @@ static NSDictionary *SPConnectOptions(void) {
     _connects++;
     _lastConnAt = SPNow();   // ★ 1.2.15：弱信号兜底计时的起点
     _connUpAt   = _lastConnAt;   // ★ 1.3.14-A2：本次连接建立时刻（算寿命，短命冷却用）
+    _stuckEsc   = 0;             // ★ 1.3.17：连上了 = 这个可见期不卡了，退避计数归零
+    if (_seenBurstAt <= 0) _seenBurstAt = _lastConnAt;
     _connecting = NO;    // ★ B2：连接已落地，守卫复位
     _stallRetries = 0;   // ★ A1：新链路，自愈计数归零
     _saw42 = NO;         // ★ 1.2.4：新链路，42 凭证复位
