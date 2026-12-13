@@ -29,7 +29,7 @@
 #include <dlfcn.h>
 #import <os/log.h>
 
-#define SPVER        @"1.3.17"
+#define SPVER        @"1.3.18"
 #define kKillSwitch  @"/var/mobile/Library/Preferences/com.jibamao.spsundiro.off"
 #define kLogPathConf @"/var/mobile/Library/Preferences/com.jibamao.spsundiro.logpath"
 #define kLogDefault  "/var/mobile/Library/Logs/sundirosp.log"
@@ -717,7 +717,20 @@ static NSDictionary *SPConnectOptions(void) {
         //   新规则：车持续可见满 N 秒仍处于 Connecting ⇒ 判定真死，取消重来。
         //     N 按本可见期内的取消次数退避：30 → 60 → 120 → 240 秒（封顶 240）。
         //   车一不广播（>60 秒没扫到）就重置可见期，绝不在车睡着时瞎折腾。
-        if (_car.state == CBPeripheralStateConnecting && _seenBurstAt > 0) {
+        // ★ 1.3.18 修复：可见期必须在**判定时**重新核对，不能只在扫到车时维护。
+        //   1.3.17 真机铁证（30.2 小时 / 298 次取消）：
+        //     17:16:24  ★ 车已持续可见 242 秒仍连不上（第 4 次退避）—— 取消
+        //     17:16:25  连接挂起 1 秒（状态=1）—— 车已 391 秒不可见      ← 车根本不在
+        //   _seenBurstAt 只在 noteCarSeen 里重置，车不广播时没人调用它，
+        //   于是拿一个几十分钟前的旧锚点算出「已持续可见 242 秒」的假象，
+        //   把「车睡着」误判成「车在旁却连不上」，白白取消 298 次。
+        if (_lastSeenAt > 0 && gnow - _lastSeenAt > 60.0) {
+            _seenBurstAt = 0;        // 车已经消失超过 60 秒 —— 这一轮作废
+            _stuckEsc    = 0;
+        }
+        //   即使可见期成立，也要求「此刻确实在广播」（15 秒内扫到过）。
+        if (_car.state == CBPeripheralStateConnecting && _seenBurstAt > 0 &&
+            _lastSeenAt > 0 && gnow - _lastSeenAt <= 15.0) {
             NSTimeInterval vis  = gnow - _seenBurstAt;
             NSTimeInterval need = 30.0;
             if      (_stuckEsc >= 3) need = 240.0;
