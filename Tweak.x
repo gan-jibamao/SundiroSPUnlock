@@ -29,7 +29,7 @@
 #include <dlfcn.h>
 #import <os/log.h>
 
-#define SPVER        @"1.3.18"
+#define SPVER        @"1.3.19"
 #define kKillSwitch  @"/var/mobile/Library/Preferences/com.jibamao.spsundiro.off"
 #define kLogPathConf @"/var/mobile/Library/Preferences/com.jibamao.spsundiro.logpath"
 #define kLogDefault  "/var/mobile/Library/Logs/sundirosp.log"
@@ -619,12 +619,25 @@ static NSDictionary *SPConnectOptions(void) {
     //   connectPeripheral 对已挂起的请求是幂等的（v1.3.5 注释已确认），重复下发无副作用。
     //   真正「请求被系统丢弃」的情形由 tryConnect 的 `state == Disconnected` 分支处理
     //   （那里本来就不 cancel，只重置守卫后重发）。
-    if (_car.state == CBPeripheralStateConnecting && held > 90.0) {
-        if (fnow - _guardLogAt > 600.0) {      // 只记日志，不动连接。10 分钟一条。
-            _guardLogAt = fnow;
-            SPLog(@"link", @"pending 已挂 %.0f 秒（状态=1）—— 保持不动，等车广播（%@）",
-                  held, why);
-        }
+    // ★ 1.3.19：车正在广播（本函数只会由 didDiscoverPeripheral 命中后调用），
+    //   而挂着的那条 pending 已经超过 60 秒 ⇒ 它早僵死了，幂等重发等于空转。
+    //   真机铁证（12-16 07:44，锁屏状态）：
+    //     07:41:12  连接挂起 12483 秒（状态=1）—— 本次会话从未见过车
+    //     07:44:22  扫描命中 → 重发连接请求（已挂 12673 秒）  ← 车出现，按 1.3.18 的 30 秒规则还要等
+    //     07:44:34  扫描命中 → 重发连接请求（已挂 12685 秒）
+    //     07:44:35  ✅ 已连接（车出现后 13 秒才连上）
+    //   24 次解锁里有 7 次是「刚连上 7~18 秒内按下」—— 那一按都是落空的。
+    //   现在：车一出现就取消重来，把 13 秒压到 1~2 秒。
+    //   取消后由 didDisconnectPeripheral 的 A6 分支负责重扫 + 0.3 秒后重连。
+    if (_car.state == CBPeripheralStateConnecting && held > 60.0) {
+        SPLog(@"link", @"★ 车在广播但 pending 已挂 %.0f 秒 —— 取消重来（%@）", held, why);
+        _stuckCancel = YES;
+        _connecting = NO;
+        _connAt = 0;
+        _stuckEsc++;
+        _seenBurstAt = fnow;
+        [_cm cancelPeripheralConnection:_car];
+        return;
     }
     SPLog(@"link", @"扫描命中 → 重发连接请求（%@，外设状态=%ld，已挂 %.0f 秒）",
           why, (long)_car.state, held);
